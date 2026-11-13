@@ -1,0 +1,29 @@
+{
+  "_about": "Generic names that mean the same drug but differ between naming systems (mostly WHO international names vs US names). Each group is matched as one concept. Starter list: have a pharmacist review and extend it.",
+  "groups": [
+    ["paracetamol", "acetaminophen"],
+    ["salbutamol", "albuterol"],
+    ["adrenaline", "epinephrine"],
+    ["noradrenaline", "norepinephrine"],
+    ["glibenclamide", "glyburide"],
+    ["lidocaine", "lignocaine"],
+    ["pethidine", "meperidine"],
+    ["furosemide", "frusemide"],
+    ["amoxicillin", "amoxycillin"],
+    ["ciclosporin", "cyclosporine", "cyclosporin"],
+    ["rifampicin", "rifampin"],
+    ["aciclovir", "acyclovir"],
+    ["cefalexin", "cephalexin"],
+    ["clomifene", "clomiphene"],
+    ["dexamfetamine", "dextroamphetamine"],
+    ["isoprenaline", "isoproterenol"],
+    ["mesalazine", "mesalamine"],
+    ["phenobarbital", "phenobarbitone"],
+    ["sulfasalazine", "sulphasalazine"],
+    ["beclometasone", "beclomethasone"],
+    ["dimeticone", "dimethicone"],
+    ["levothyroxine", "thyroxine"],
+    ["orciprenaline", "metaproterenol"],
+    ["methylthioninium chloride", "methylene blue"]
+  ]
+}

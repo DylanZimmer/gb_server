@@ -1,0 +1,21 @@
+{
+  "name": "gb-server",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Codex server: imports drug and condition sources, manages translations and review, and builds language and country packs for Codex instances.",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "start": "node ./bin/www",
+    "dev": "node --watch ./bin/www",
+    "cli": "node ./src/cli.js",
+    "test": "node --test \"test/**/*.test.js\""
+  },
+  "dependencies": {
+    "debug": "~2.6.9",
+    "express": "^4.21.2",
+    "morgan": "^1.12.1",
+    "neo4j-driver": "^5.28.1"
+  }
+}

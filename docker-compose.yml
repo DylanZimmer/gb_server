@@ -1,0 +1,94 @@
+# Codex server.
+#   docker compose up -d                          starts caddy (HTTPS), the API and backups
+#   ./scripts/run-ingest.sh --sources rxnorm      import: starts Neo4j, runs ingest, links, rebuilds packs, stops Neo4j
+# Settings come from .env (copy .env.example); NEO4J_PASSWORD is required.
+services:
+  # Public entry point: HTTPS with automatic certificates, forwarding to the API.
+  caddy:
+    image: caddy:2.8
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:-:80}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - gb-server
+
+  gb-server:
+    build: .
+    image: gb-server:latest
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3000:3000"   # local only; the outside world comes in through caddy
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      NEO4J_URI: bolt://gb-neo4j:7687
+      NEO4J_PASSWORD: ${NEO4J_PASSWORD:?Set NEO4J_PASSWORD in .env}
+      DATA_DIR: /data
+      INGEST_MODE: external
+    volumes:
+      - gb_data:/data
+
+  # Nightly copy of the database and pack files (see backup/backup.sh).
+  backup:
+    build: ./backup
+    image: gb-backup:latest
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - gb_data:/source
+      - gb_backups:/backups
+
+  # Runs only when started (profile "jobs"): imports sources into Neo4j, then exits.
+  ingest:
+    build: ./python
+    image: gb-ingest:latest
+    profiles: ["jobs"]
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      NEO4J_URI: bolt://gb-neo4j:7687
+      NEO4J_PASSWORD: ${NEO4J_PASSWORD:?Set NEO4J_PASSWORD in .env}
+    volumes:
+      - gb_dumps:/data/dumps   # for --dump /data/dumps; ingest never touches the API's database
+    depends_on:
+      gb-neo4j:
+        condition: service_healthy
+
+  # Raw source data. Only needs to run during imports; run-ingest.sh starts and stops it.
+  gb-neo4j:
+    image: neo4j:5.18.0
+    profiles: ["jobs"]
+    environment:
+      NEO4J_AUTH: neo4j/${NEO4J_PASSWORD:?Set NEO4J_PASSWORD in .env}
+      NEO4J_PLUGINS: '["apoc"]'
+      NEO4J_dbms_security_procedures_unrestricted: "apoc.*"
+    ports:
+      - "127.0.0.1:7475:7474"
+      - "127.0.0.1:7688:7687"
+    volumes:
+      - gb_neo4j_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "cypher-shell -u neo4j -p \"$${NEO4J_AUTH#neo4j/}\" 'RETURN 1' > /dev/null 2>&1"]
+      interval: 5s
+      timeout: 15s
+      retries: 30
+      start_period: 20s
+
+volumes:
+  gb_data:
+  gb_dumps:
+  gb_backups:
+  gb_neo4j_data:
+  caddy_data:
+  caddy_config:

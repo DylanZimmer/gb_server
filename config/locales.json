@@ -1,0 +1,40 @@
+{
+  "languages": {
+    "de": { "name": "German", "countries": ["DE"] },
+    "en": { "name": "English", "countries": ["US", "GB", "CA", "IN", "NG", "KE"] },
+    "es": { "name": "Spanish", "countries": ["ES", "MX"] },
+    "eu": { "name": "Basque", "countries": ["ES"] },
+    "fr": { "name": "French", "countries": ["FR", "BE", "CA"] },
+    "hi": { "name": "Hindi", "countries": ["IN"] },
+    "ht": { "name": "Haitian Creole", "countries": ["HT"] },
+    "ig": { "name": "Igbo", "countries": ["NG"] },
+    "it": { "name": "Italian", "countries": ["IT"] },
+    "pcm": { "name": "Nigerian Pidgin", "countries": ["NG"] },
+    "pl": { "name": "Polish", "countries": ["PL"] },
+    "pt": { "name": "Portuguese", "countries": ["BR", "PT"] },
+    "ru": { "name": "Russian", "countries": ["RU"] },
+    "sw": { "name": "Swahili", "countries": ["KE", "TZ"] },
+    "uk": { "name": "Ukrainian", "countries": ["UA"] }
+  },
+  "countries": {
+    "BE": "Belgium",
+    "BR": "Brazil",
+    "CA": "Canada",
+    "DE": "Germany",
+    "ES": "Spain",
+    "FR": "France",
+    "GB": "United Kingdom",
+    "HT": "Haiti",
+    "IN": "India",
+    "IT": "Italy",
+    "KE": "Kenya",
+    "MX": "Mexico",
+    "NG": "Nigeria",
+    "PL": "Poland",
+    "PT": "Portugal",
+    "RU": "Russia",
+    "TZ": "Tanzania",
+    "UA": "Ukraine",
+    "US": "United States"
+  }
+}
