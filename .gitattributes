@@ -1,3 +1,2 @@
 # Shell scripts run inside Linux containers and on Linux hosts: keep Unix line endings on every OS.
 *.sh text eol=lf
-deploy/Caddyfile text eol=lf

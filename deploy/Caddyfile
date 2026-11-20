@@ -1,6 +1,0 @@
-# HTTPS in front of the API. Set SITE_ADDRESS in .env to the server's domain (e.g. codex.example.org)
-# and Caddy gets and renews a Let's Encrypt certificate by itself. Left unset, it serves plain HTTP on :80.
-{$SITE_ADDRESS} {
-	encode gzip
-	reverse_proxy gb-server:3000
-}

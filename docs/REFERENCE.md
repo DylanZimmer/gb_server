@@ -24,11 +24,12 @@ pip install -r python/requirements.txt
 npm run cli -- ingest --sources rxnorm --limit 20
 ```
 
-### Deployment (Docker Compose on one Linux machine)
+### Deployment (Docker Compose and Tailscale on one Linux machine)
 
 ```bash
-cp .env.example .env               # NEO4J_PASSWORD, ADMIN_API_KEY, SITE_ADDRESS, source keys, backup remote
-docker compose up -d --build       # caddy (HTTPS), gb-server, backup
+cp .env.example .env               # NEO4J_PASSWORD, ADMIN_API_KEY, source keys, backup remote
+docker compose up -d --build       # gb-server, backup
+tailscale serve --bg 3000          # HTTPS on the tailnet (see "Access through Tailscale" below)
 docker compose exec gb-server node src/cli.js create-user --name "Ana" --role admin
 ./scripts/run-ingest.sh            # first import; then schedule it with cron
 ```
@@ -41,13 +42,26 @@ Cron example (weekly, Sunday 03:00):
 
 | Container | Image | Runs | Volumes |
 |---|---|---|---|
-| caddy | `caddy:2.8` | always; ports 80/443 | `caddy_data`, `caddy_config` (certificates) |
 | gb-server | `./Dockerfile` | always; port 3000 on localhost only | `gb_data` (SQLite + packs) |
 | backup | `./backup/Dockerfile` | always; acts every `BACKUP_INTERVAL_HOURS` | reads `gb_data`, writes `gb_backups` |
 | ingest | `./python/Dockerfile` | only via `run-ingest.sh` (profile `jobs`) | `gb_dumps` |
 | gb-neo4j | `neo4j:5.18.0` | only during imports (profile `jobs`) | `gb_neo4j_data`; ports 7475/7688 on localhost only |
 
 `run-ingest.sh` passes its arguments to the importer: `--sources`, `--limit`, `--force`, `--no-unify`, `--dump /data/dumps`. On Windows Git Bash, set `MSYS_NO_PATHCONV=1` before passing paths like `/data/dumps`.
+
+### Access through Tailscale
+
+The server is reachable only from devices on your tailnet. There is no reverse proxy container: Tailscale runs on the host, and `tailscale serve` terminates HTTPS and forwards to gb-server, which listens on `127.0.0.1:3000` only. Nothing listens on a public port, so the host needs no port forwarding and no domain.
+
+One-time setup:
+
+1. In the Tailscale admin console, under DNS, turn on **MagicDNS** and **HTTPS Certificates**.
+2. On the host, install Tailscale and join the tailnet: `sudo tailscale up --hostname codex-server` (choose the name now; it becomes part of the URL the boxes use).
+3. In the admin console, turn off **key expiry** for this machine so it stays on the tailnet.
+4. Start the stack (`docker compose up -d`), then run `sudo tailscale serve --bg 3000`. `--bg` keeps the setting across reboots.
+5. Check it: `tailscale serve status` shows `https://codex-server.<tailnet>.ts.net` → `http://127.0.0.1:3000`. The first request may take a few seconds while the certificate is issued.
+
+Every client, meaning admins, reviewers, translators and each Codex box, must be on the tailnet, and its server address must be `https://codex-server.<tailnet>.ts.net`. Use Tailscale ACLs to limit what this machine can reach and who can reach it. To stop serving: `sudo tailscale serve --https=443 off`.
 
 ### Backups and restore
 
@@ -145,7 +159,6 @@ All settings are in [.env.example](../.env.example), with comments. The main one
 | `RXN_ONLY_RXCUIS` | import only these RxNorm ingredients (a small demo subset) |
 | `AUTO_TRANSLATE_PROVIDER` | `none`, `google` (+ `GOOGLE_TRANSLATE_API_KEY`), or `echo` (testing only) |
 | `ALLOW_SELF_ASSIGN` | whether boxes may set their own country/languages at check-in |
-| `SITE_ADDRESS` | domain for HTTPS (caddy) |
 | `BACKUP_*`, `RCLONE_CONFIG_*` | backup schedule, retention, off-site copy |
 | `ALERT_WEBHOOK_URL` | where failure alerts go |
 
@@ -213,7 +226,7 @@ A pack gets a new version only when its content changes. Rebuilds happen automat
   - synonyms; brand rules; link-issue decisions
   - stable Concept IDs
 - **Docker, the full stack:**
-  - All 5 images build. caddy serves the API and admin page on port 80.
+  - All images build. gb-server serves the API and admin page on `localhost:3000`.
   - Real RxNorm import of ibuprofen, acetaminophen and hydrocodone:
     - "acetaminophen" joined the demo "Paracetamol" concept through the synonym list
     - 80 US brands were attached (Advil → ibuprofen)
@@ -223,7 +236,7 @@ A pack gets a new version only when its content changes. Rebuilds happen automat
 **Not yet tested:**
 - DrugBank, ICD-11 and SNOMED imports (need keys)
 - the Google provider (needs a key)
-- HTTPS with a real domain
+- HTTPS through `tailscale serve` on the real host
 - uploading backups to a real remote
 - `run-ingest.sh` from cron on a Linux host
 

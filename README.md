@@ -16,10 +16,12 @@ Details (commands, API, settings, rules, test results) are in [docs/REFERENCE.md
   ICD-11, SNOMED)
        │
        ▼
- ┌──────────┐    ┌─────────┐    ┌──────────────────────────────────────┐   ┌───────┐
- │  ingest  │──► │  Neo4j  │──► │ gb-server                            │◄──│ caddy │◄── check in,
- │ (Python) │    │  raw    │    │  1 link:      one ID per drug        │   │ HTTPS │    download packs,
- └──────────┘    │  source │    │  2 translate: fill gaps by machine   │   └───────┘    send translations
+ ┌──────────┐    ┌─────────┐    ┌──────────────────────────────────────┐   ┌───────────┐
+ │  ingest  │──► │  Neo4j  │──► │ gb-server                            │◄──│ tailscale │◄── check in,
+ │ (Python) │    │  raw    │    │  1 link:      one ID per drug        │   │ serve     │    download packs,
+ └──────────┘    │  source │    │  2 translate: fill gaps by machine   │   │ (HTTPS,   │    send translations
+                 │         │    │                                      │   │ host)     │    (tailnet only)
+                 │         │    │                                      │   └───────────┘
   runs during    │  data   │    │  3 review:    people approve/reject  │
   imports only   └─────────┘    │  4 package:   build language/country │
                  on only during │               packs                  │──► backup ──► off-site copy
@@ -32,13 +34,15 @@ Details (commands, API, settings, rules, test results) are in [docs/REFERENCE.md
 
 | Container | Runs | What it does |
 |---|---|---|
-| **caddy** | always | The front door. Handles HTTPS and certificates, and passes requests to gb-server. |
 | **gb-server** | always | The brain. Links data, manages translations and reviews, builds packs, answers the boxes, and hosts the admin page. |
 | **backup** | always (acts nightly) | Copies the server's database and packs, and optionally sends them off-site. |
 | **ingest** | only during an import | Fetches the outside sources and writes them into Neo4j, then exits. |
 | **gb-neo4j** | only during an import | Holds the raw source data while it's being linked. |
 
-The only code outside the containers is [scripts/run-ingest.sh](scripts/run-ingest.sh). A scheduled job on the host runs it: it starts Neo4j, runs ingest, has gb-server link and rebuild, then stops Neo4j.
+Two things run on the host, outside the containers:
+
+- **Tailscale** is the front door. `tailscale serve` gives the server an HTTPS address on the tailnet (`https://<machine>.<tailnet>.ts.net`) and forwards to gb-server on `localhost:3000`. Only devices on the tailnet can reach it; nothing is exposed to the public internet.
+- [scripts/run-ingest.sh](scripts/run-ingest.sh), run by a scheduled job: it starts Neo4j, runs ingest, has gb-server link and rebuild, then stops Neo4j.
 
 ---
 
@@ -67,7 +71,7 @@ The only code outside the containers is [scripts/run-ingest.sh](scripts/run-inge
 | `src/routes/` | the web API that the boxes, translators, reviewers and admins call |
 | `public/admin/` | the admin and review web page |
 | `config/` | languages and countries, fallback languages, drug-name synonyms |
-| `backup/`, `deploy/` | the backup container and caddy's settings |
+| `backup/` | the backup container |
 | `scripts/` | the scheduled import script |
 | `test/` | end-to-end tests |
 
@@ -77,11 +81,12 @@ The only code outside the containers is [scripts/run-ingest.sh](scripts/run-inge
 
 ```bash
 cp .env.example .env            # fill in passwords, keys and your domain
-docker compose up -d --build    # starts caddy, gb-server and backup
+docker compose up -d --build    # starts gb-server and backup
+tailscale serve --bg 3000       # once, on the host: HTTPS on the tailnet
 ./scripts/run-ingest.sh         # an import; schedule it weekly with cron
 ```
 
-Then open `https://<your domain>/admin/` with an admin key. For local development without Docker, use `npm install && npm start`. Full instructions are in [docs/REFERENCE.md](docs/REFERENCE.md).
+Then, from any device on the tailnet, open `https://<machine>.<tailnet>.ts.net/admin/` with an admin key. For local development without Docker, use `npm install && npm start`. Full instructions are in [docs/REFERENCE.md](docs/REFERENCE.md).
 
 ---
 
@@ -99,7 +104,7 @@ Then open `https://<your domain>/admin/` with an admin key. For local developmen
 **Not yet tested** (needs your accounts):
 - DrugBank, ICD-11 and SNOMED imports
 - Google Translate
-- HTTPS on a real domain
+- HTTPS through `tailscale serve` on the real host
 - off-site backup upload
 
 **The Codex boxes' side** is built (see Codex's README, "Connecting to the Codex server"):
