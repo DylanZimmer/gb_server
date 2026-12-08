@@ -45,13 +45,48 @@ router.post('/instances', (req, res) => {
   res.status(201).json({ instance: principal, api_key: apiKey });
 });
 
-// GET /v1/admin/instances — includes each instance's installed versions and last check-in.
-router.get('/instances', (req, res) => res.json({ instances: auth.listPrincipals('instance') }));
+const parseReport = (r) => ({
+  round_id: r.round_id, app: r.app, trigger: r.trigger, status: r.status,
+  changes: JSON.parse(r.changes), errors: JSON.parse(r.errors), detail: r.detail,
+  started_at: r.started_at, finished_at: r.finished_at, received_at: r.received_at,
+});
 
-// PATCH /v1/admin/principals/:id { revoked?, assignment?, languages?, name? }
+// GET /v1/admin/instances — each instance's apps (what they have), last check-in, and per app its
+// last sync report (`last_sync`) and when it last synced without problems (`last_ok_at`).
+router.get('/instances', (req, res) => {
+  const last = db.get().prepare(`SELECT r.* FROM sync_reports r
+      JOIN (SELECT instance_id, app, MAX(id) AS id FROM sync_reports GROUP BY instance_id, app) m ON m.id = r.id`).all();
+  const lastOk = db.get().prepare(`SELECT instance_id, app, MAX(received_at) AS at FROM sync_reports
+      WHERE status = 'ok' GROUP BY instance_id, app`).all();
+  const instances = auth.listPrincipals('instance').map((i) => {
+    const sync = {};
+    for (const r of last.filter((x) => x.instance_id === i.id)) sync[r.app] = { ...parseReport(r), last_ok_at: null };
+    for (const r of lastOk.filter((x) => x.instance_id === i.id)) if (sync[r.app]) sync[r.app].last_ok_at = r.at;
+    return { ...i, last_sync: sync };
+  });
+  res.json({ instances });
+});
+
+// GET /v1/admin/instances/:id/reports?app=&limit= — a box's sync history, newest first.
+router.get('/instances/:id/reports', (req, res) => {
+  if (!auth.getPrincipal(req.params.id)) throw new HttpError(404, 'Not found');
+  const limit = Math.min(Number(req.query.limit) || 50, 500);
+  const rows = req.query.app
+    ? db.get().prepare('SELECT * FROM sync_reports WHERE instance_id = ? AND app = ? ORDER BY id DESC LIMIT ?').all(req.params.id, String(req.query.app), limit)
+    : db.get().prepare('SELECT * FROM sync_reports WHERE instance_id = ? ORDER BY id DESC LIMIT ?').all(req.params.id, limit);
+  res.json({ reports: rows.map(parseReport) });
+});
+
+// PATCH /v1/admin/principals/:id { revoked?, assignment?, languages?, name?, tailnet?: null }
+// tailnet: null unlinks an instance from its tailnet device (e.g. a rebuilt box that joined as a new device);
+// it is linked again at its next check-in or enrollment.
 router.patch('/principals/:id', (req, res) => {
   const body = req.body || {};
   const changes = {};
+  if (body.tailnet !== undefined) {
+    if (body.tailnet !== null) throw new HttpError(400, 'tailnet can only be set to null (unlink)');
+    changes.tailnet = null;
+  }
   if (body.revoked !== undefined) changes.revoked = Boolean(body.revoked);
   if (body.name !== undefined) changes.name = body.name;
   if (body.languages !== undefined) changes.languages = languagesFrom(body.languages);

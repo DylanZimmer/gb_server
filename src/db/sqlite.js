@@ -91,6 +91,7 @@ CREATE TABLE IF NOT EXISTS principals (
   last_seen_at     TEXT,
   last_check_in_at TEXT,
   created_at       TEXT NOT NULL
+  -- Columns added later are in PRINCIPAL_COLUMNS below, so older databases get them too.
 );
 
 CREATE TABLE IF NOT EXISTS pack_versions (
@@ -138,6 +139,25 @@ CREATE TABLE IF NOT EXISTS link_issues (
   UNIQUE (kind, system, external_id)
 );
 
+-- What each box reported after each sync round: one row per app per round. The server's record of
+-- which boxes are up to date, and since when.
+CREATE TABLE IF NOT EXISTS sync_reports (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  instance_id  TEXT NOT NULL REFERENCES principals (id),
+  round_id     TEXT NOT NULL,
+  app          TEXT NOT NULL,
+  trigger      TEXT,
+  status       TEXT NOT NULL CHECK (status IN ('ok', 'partial', 'failed', 'skipped')),
+  changes      TEXT NOT NULL DEFAULT '[]',
+  errors       TEXT NOT NULL DEFAULT '[]',
+  detail       TEXT,
+  started_at   TEXT,
+  finished_at  TEXT,
+  received_at  TEXT NOT NULL,
+  UNIQUE (instance_id, round_id, app)
+);
+CREATE INDEX IF NOT EXISTS sync_reports_by_instance ON sync_reports (instance_id, app, id);
+
 CREATE TABLE IF NOT EXISTS audit_log (
   id     INTEGER PRIMARY KEY AUTOINCREMENT,
   actor  TEXT NOT NULL,
@@ -148,6 +168,28 @@ CREATE TABLE IF NOT EXISTS audit_log (
 );
 `;
 
+// Added to principals after the first release. Instances only: the tailnet device a box runs on
+// (Tailscale's stable node ID, its name and IP, when it was last seen) and how the box was added.
+const PRINCIPAL_COLUMNS = {
+  enrolled_via: "TEXT NOT NULL DEFAULT 'admin'", // admin: created on the admin page or CLI; tailnet: enrolled itself
+  tailscale_node_id: 'TEXT',
+  tailscale_name: 'TEXT',
+  tailscale_ip: 'TEXT',
+  tailscale_seen_at: 'TEXT',
+  // What each app on the box reported at its last check-in: { codex: { version, installed: {...}, reported_at } }.
+  apps: 'TEXT',
+};
+
+function migrate(d) {
+  const have = new Set(d.prepare('PRAGMA table_info(principals)').all().map((c) => c.name));
+  for (const [name, type] of Object.entries(PRINCIPAL_COLUMNS)) {
+    if (!have.has(name)) d.exec(`ALTER TABLE principals ADD COLUMN ${name} ${type}`);
+  }
+  // One box per tailnet device.
+  d.exec(`CREATE UNIQUE INDEX IF NOT EXISTS principals_by_tailscale_node
+          ON principals (tailscale_node_id) WHERE tailscale_node_id IS NOT NULL`);
+}
+
 let db = null;
 
 function open(file = config.dbFile) {
@@ -155,6 +197,7 @@ function open(file = config.dbFile) {
   db = new DatabaseSync(file);
   db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
   db.exec(SCHEMA);
+  migrate(db);
   // A server that stopped mid-job leaves runs marked "running"; mark them so they are not mistaken for live ones.
   db.prepare("UPDATE job_runs SET status = 'interrupted', finished_at = ? WHERE status = 'running'").run(now());
   return db;

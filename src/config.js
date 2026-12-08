@@ -36,6 +36,20 @@ module.exports = {
   allowSelfAssign: bool(env.ALLOW_SELF_ASSIGN, true),
   checkInIntervalSeconds: int(env.CHECK_IN_INTERVAL_SECONDS, 6 * 3600),
 
+  // Boxes on the tailnet. See docs/REFERENCE.md, "Access through Tailscale" and "Box enrollment".
+  tailnet: {
+    // A box with no key may enroll itself if it is a tailnet device with this tag.
+    autoEnroll: bool(env.AUTO_ENROLL, true),
+    enrollTag: env.ENROLL_TAG || 'tag:codex-box',
+    // How the server asks Tailscale who is calling: socket (tailscaled's local API), cli (`tailscale whois`), off.
+    whois: (env.TAILSCALE_WHOIS || (process.platform === 'win32' ? 'cli' : 'socket')).toLowerCase(),
+    socket: env.TAILSCALED_SOCKET || '/var/run/tailscale/tailscaled.sock',
+    cli: env.TAILSCALE_BIN || 'tailscale',
+    // Where `tailscale serve` connects from. Only these may say who the caller is (X-Forwarded-For).
+    // IPs or IPv4 CIDRs; in Docker this is the compose network's gateway (see docker-compose.yml).
+    serveFrom: list(env.TAILSCALE_SERVE_FROM || '127.0.0.1,::1'),
+  },
+
   neo4j: {
     uri: env.NEO4J_URI || '',
     user: env.NEO4J_USER || 'neo4j',

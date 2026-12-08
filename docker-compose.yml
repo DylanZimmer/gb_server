@@ -18,8 +18,15 @@ services:
       NEO4J_PASSWORD: ${NEO4J_PASSWORD:?Set NEO4J_PASSWORD in .env}
       DATA_DIR: /data
       INGEST_MODE: external
+      # `tailscale serve` on the host reaches the container from this network's gateway (see networks below).
+      # Only requests from there may say which tailnet device is calling.
+      TAILSCALE_SERVE_FROM: 172.31.250.1
+      TAILSCALE_WHOIS: socket
     volumes:
       - gb_data:/data
+      # The host's Tailscale, so the server can ask which tailnet device is calling (whois; read-only access
+      # because the container runs as a non-root user). Boxes enroll themselves through this.
+      - /var/run/tailscale/tailscaled.sock:/var/run/tailscale/tailscaled.sock
 
   # Nightly copy of the database and pack files (see backup/backup.sh).
   backup:
@@ -69,6 +76,16 @@ services:
       timeout: 15s
       retries: 30
       start_period: 20s
+
+# A fixed subnet, so the gateway address in TAILSCALE_SERVE_FROM is known. If it clashes with a network
+# already on the host, pick another private /24 and change TAILSCALE_SERVE_FROM to match.
+# Changing it on a running stack needs `docker compose down` first.
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.31.250.0/24
+          gateway: 172.31.250.1
 
 volumes:
   gb_data:

@@ -53,15 +53,63 @@ Cron example (weekly, Sunday 03:00):
 
 The server is reachable only from devices on your tailnet. There is no reverse proxy container: Tailscale runs on the host, and `tailscale serve` terminates HTTPS and forwards to gb-server, which listens on `127.0.0.1:3000` only. Nothing listens on a public port, so the host needs no port forwarding and no domain.
 
-One-time setup:
+The tailnet is also how boxes are identified. `tailscale serve` passes on the caller's tailnet IP (it overwrites `X-Forwarded-For`, so a caller can't fake it), and gb-server asks the host's Tailscale which device has that IP. Boxes are tailnet devices tagged `tag:codex-box`; the server is tagged `tag:gb-server`.
 
-1. In the Tailscale admin console, under DNS, turn on **MagicDNS** and **HTTPS Certificates**.
-2. On the host, install Tailscale and join the tailnet: `sudo tailscale up --hostname codex-server` (choose the name now; it becomes part of the URL the boxes use).
-3. In the admin console, turn off **key expiry** for this machine so it stays on the tailnet.
-4. Start the stack (`docker compose up -d`), then run `sudo tailscale serve --bg 3000`. `--bg` keeps the setting across reboots.
-5. Check it: `tailscale serve status` shows `https://codex-server.<tailnet>.ts.net` → `http://127.0.0.1:3000`. The first request may take a few seconds while the certificate is issued.
+**1. Tailnet policy** (admin console → Access controls). Add the two tags and the rules below. Merge them into the policy you already have; don't replace it. If the policy still has the default "everyone can reach everything" rule, boxes can reach every device on the tailnet until you narrow that rule.
 
-Every client, meaning admins, reviewers, translators and each Codex box, must be on the tailnet, and its server address must be `https://codex-server.<tailnet>.ts.net`. Use Tailscale ACLs to limit what this machine can reach and who can reach it. To stop serving: `sudo tailscale serve --https=443 off`.
+```jsonc
+{
+  "tagOwners": {
+    "tag:gb-server": ["autogroup:admin"],
+    "tag:codex-box": ["autogroup:admin"],
+  },
+  "grants": [
+    // Boxes reach the server over HTTPS, and nothing else.
+    { "src": ["tag:codex-box"], "dst": ["tag:gb-server"], "ip": ["tcp:443"] },
+    // People on the tailnet (admins, reviewers, translators) reach the admin page.
+    { "src": ["autogroup:member"], "dst": ["tag:gb-server"], "ip": ["tcp:443"] },
+  ],
+}
+```
+
+Tagged devices don't expire, so boxes in the field and the server stay on the tailnet.
+
+**2. The server host** (once):
+
+1. In the admin console, under DNS, turn on **MagicDNS** and **HTTPS Certificates**.
+2. Install Tailscale and join, tagged: `sudo tailscale up --hostname codex-server --advertise-tags=tag:gb-server`. The hostname becomes part of the URL the boxes use.
+3. Start the stack (`docker compose up -d`), then run `sudo tailscale serve --bg 3000`. `--bg` keeps the setting across reboots.
+4. Check it: `tailscale serve status` shows `https://codex-server.<tailnet>.ts.net` → `http://127.0.0.1:3000`. The first request may take a few seconds while the certificate is issued.
+
+docker-compose.yml mounts the host's `/var/run/tailscale/tailscaled.sock` into gb-server, which runs as a non-root user and so gets read-only access (enough for whois). It also gives the compose network a fixed gateway (`172.31.250.1`), which is where `tailscale serve`'s requests arrive from; `TAILSCALE_SERVE_FROM` must match it. Only requests from that address may name the caller.
+
+To stop serving: `sudo tailscale serve --https=443 off`.
+
+**3. Auth keys for boxes** (admin console → Settings → Keys → Generate auth key): **Pre-approved**, **Tags: `tag:codex-box`**. Use a one-off key per box, or a reusable key with a short expiry for a batch. Don't put auth keys in images or repositories.
+
+### Box enrollment
+
+A box ships with gb_server_frontend installed and **no key**. It enrolls itself the first time it syncs.
+
+Preparing a box (before it ships):
+
+1. Join the tailnet with a `tag:codex-box` auth key: `sudo tailscale up --auth-key=<key> --hostname <box name>`. Do this while imaging, not on arrival: the auth key is then never on the shipped box, and an auth key's expiry no longer matters once the device has joined.
+2. In gb_server_frontend's `.env`: `GB_SERVER_URL=https://codex-server.<tailnet>.ts.net`, `BOX_COUNTRY`, `BOX_LANGUAGES`. Leave `BOX_KEY` empty.
+3. Make the box's shared key for its apps: `sudo gb_server_frontend/scripts/setup-box.sh <user>` (writes `SYNC_TOKEN` to `/opt/gb-box/box.env`; required by every app on the box, unrelated to `BOX_KEY`, and never leaves the box).
+
+What happens at the first sync:
+
+1. The box calls `POST /v1/instances/enroll` with no key, sending its country and languages.
+2. The server takes the caller's tailnet IP from `tailscale serve`, asks Tailscale which device it is, and checks that the device is tagged `ENROLL_TAG`. Requests that didn't come through `tailscale serve`, or from an untagged device, are refused (and logged in the audit log).
+3. The server creates the box's instance (`i_…`, named after the device), ties it to the device's Tailscale node ID, and returns a key. An alert goes out for every new box.
+4. The box keeps the key in `data/box.json` and syncs as usual.
+
+Rules:
+
+- **One instance per tailnet device.** If a device that already has an instance enrolls again (the box lost `data/box.json`), it gets a new key for its existing instance, which keeps its ID and history. A revoked instance can't enroll again.
+- **A key works only from its own device.** At each check-in the server compares the calling device with the one the instance is tied to and refuses a key used from another device (with an alert). A box added by hand on the admin page is tied to the first device it checks in from.
+- **A rebuilt box** that rejoined the tailnet as a new device: press **Unlink** next to it on the Instances page; it is tied to its new device at its next check-in.
+- **To stop all self-enrollment** (e.g. an auth key leaked): set `AUTO_ENROLL=false` and restart. Boxes that already have keys keep working. Remove the unwanted device in the Tailscale admin console and revoke its instance.
 
 ### Backups and restore
 
@@ -96,7 +144,9 @@ Base path `/v1`. Everything except `/v1/health` needs `Authorization: Bearer <ke
 | GET | `/packs/:id` | any key | every version of a pack |
 | GET | `/packs/:id/:version` (`latest` ok) | any key | download; `?format=codex` for today's Codex format; supports Range |
 | GET | `/packs/:id/:version/manifest` | any key | checksum, size, required core version |
-| POST | `/instances/check-in` | instance | `{installed, assignment?}` → install / update / remove / unavailable |
+| POST | `/instances/enroll` | no key; tailnet devices tagged `ENROLL_TAG` only | `{assignment?}` → `{instance, api_key, created}` (see "Box enrollment") |
+| POST | `/instances/check-in` | instance | `{apps: {codex: {version?, installed, settings?}}, assignment?}` → per app: install / update / remove / unavailable (see "Instance check-in" below). The old `{installed}` body still works. Refused (403) when the key is used from a different tailnet device than its own |
+| POST | `/instances/report` | instance | after each sync round: `{round_id, trigger, started_at, finished_at, apps: {codex: {status: ok\|partial\|failed\|skipped, changes, errors, detail}}}` |
 | POST | `/submissions` | translator, instance, reviewer, admin | `{submissions:[{client_id, concept_id or canonical, language, country?, type?, text, note?, submitted_by?}]}` |
 | GET | `/submissions` | same | your submissions and review results |
 | GET | `/review/queue?language=&type=&status=submitted\|machine` | reviewer, admin | items to review, with the name shipping today |
@@ -104,8 +154,9 @@ Base path `/v1`. Everything except `/v1/health` needs `Authorization: Bearer <ke
 | GET | `/review/terms/:id/history` | reviewer, admin | every change to a term |
 | GET | `/concepts?q=` · `/concepts/:id` · `/concepts/lookup?system=&id=` | any key | concept search, detail, outside-ID lookup |
 | POST / GET | `/admin/users` | admin | create (key shown once) / list |
-| POST / GET | `/admin/instances` | admin | create (key shown once) / list with installed packs and last check-in |
-| PATCH | `/admin/principals/:id` | admin | `{revoked?, assignment?, languages?, name?}` |
+| POST / GET | `/admin/instances` | admin | create (key shown once) / list with each app's inventory, last check-in, last sync report per app (`last_sync`) and when it was last fully up to date (`last_ok_at`) |
+| GET | `/admin/instances/:id/reports?app=&limit=` | admin | a box's sync history, newest first |
+| PATCH | `/admin/principals/:id` | admin | `{revoked?, assignment?, languages?, name?, tailnet?: null}`; `tailnet: null` unlinks a box from its tailnet device |
 | POST | `/admin/principals/:id/rotate-key` | admin | new key; the old one stops working |
 | GET | `/admin/link-issues?status=&kind=` | admin | uncertain matches |
 | POST | `/admin/link-issues/:id` | admin | `{action: assign, concept_id}` · `{action: new}` · `{action: dismiss}` |
@@ -116,16 +167,50 @@ Base path `/v1`. Everything except `/v1/health` needs `Authorization: Bearer <ke
 | POST | `/admin/pipeline` | admin | everything configured, in the background |
 | GET | `/admin/jobs` · `/admin/coverage` · `/admin/audit` · `/admin/settings` | admin | job runs, per-language coverage, audit log, settings |
 
-Instance check-in example:
+### Instance check-in
+
+A box checks in once per sync round with what each of its apps has. The server works out, per app, the
+gap between what the box should have and what it has. For Codex: core, a language pack per assigned
+language and the assigned country's pack, each at its latest version.
 
 ```http
 POST /v1/instances/check-in
-{ "installed": { "core": 3, "lang-uk": 7 }, "assignment": { "country": "KE", "languages": ["sw"] } }
+{ "apps": { "codex": { "version": "1.0.0", "installed": {
+    "core":       { "version": 3, "content_hash": "…", "intact": null },
+    "lang-uk":    { "version": 7, "content_hash": "…", "intact": true },
+    "country-UA": { "version": 2, "content_hash": "…", "intact": false },
+    "lang-ru":    4 },
+    "settings": { "languages": ["uk"] } } },
+  "assignment": { "country": "UA", "languages": ["uk"] } }
 ```
 ```json
-{ "install": [{ "id": "lang-sw", "version": 1, "sha256": "…", "url": "/v1/packs/lang-sw/1", "codex_url": "/v1/packs/lang-sw/1?format=codex" }],
-  "update": [], "remove": ["country-UA", "lang-uk"], "unavailable": ["country-KE"], "next_check_in_seconds": 21600 }
+{ "assignment": { "country": "UA", "languages": ["uk"] }, "next_check_in_seconds": 21600,
+  "apps": { "codex": {
+    "install": [],
+    "update": [{ "id": "lang-uk", "version": 9, "from_version": 7, "reason": "newer_version", "position": 1,
+                 "content_hash": "…", "file": { "url": "/v1/packs/lang-uk/9?format=codex", "sha256": "…" } },
+               { "id": "country-UA", "version": 2, "from_version": 2, "reason": "damaged", "position": 2, "file": { … } }],
+    "remove": ["lang-ru"], "unavailable": [] } } }
 ```
+
+An app's `settings` are what was chosen for it on the box's page; they apply to that app only and are
+kept with its inventory. Each app defines its own in `src/services/apps.js`. Codex has one:
+`languages`, 0-10 language codes; when sent, Codex gets those language packs instead of the
+assignment's languages (core and the country pack are unchanged). Left out, the assignment decides.
+
+An installed pack is updated when:
+
+| reason | when |
+|---|---|
+| `newer_version` | the server has a newer version |
+| `version_differs` | the box has a version that isn't the server's latest, e.g. a higher one after the server was restored from a backup; the server's version wins |
+| `content_differs` | same version number, different `content_hash` |
+| `damaged` | the app reports its copy is no longer intact |
+
+Missing packs are in `install` (reason `missing`). Install items in `position` order (core first). `file` is
+the file to download for that app (for Codex, its own format for language packs), with the checksum to verify.
+Only the apps in the request are planned for. A pack only gets a new version when its content changes
+(approved translations, imports, machine translation, linking decisions); the whole pack is replaced.
 
 ---
 
@@ -158,7 +243,12 @@ All settings are in [.env.example](../.env.example), with comments. The main one
 | `DRUGBANK_API_KEY`, `ICD_CLIENT_ID/SECRET`, `SNOMED_USER_AGENT` | source access; RxNorm needs nothing |
 | `RXN_ONLY_RXCUIS` | import only these RxNorm ingredients (a small demo subset) |
 | `AUTO_TRANSLATE_PROVIDER` | `none`, `google` (+ `GOOGLE_TRANSLATE_API_KEY`), or `echo` (testing only) |
-| `ALLOW_SELF_ASSIGN` | whether boxes may set their own country/languages at check-in |
+| `ALLOW_SELF_ASSIGN` | whether boxes may set their own country/languages at check-in and enrollment |
+| `AUTO_ENROLL` | `true` (default): a box with no key may enroll itself from a tailnet device tagged `ENROLL_TAG` |
+| `ENROLL_TAG` | the tag a box's tailnet device must carry to enroll (default `tag:codex-box`) |
+| `TAILSCALE_WHOIS` | how the server asks Tailscale who is calling: `socket` (default on Linux), `cli` (default on Windows), `off` |
+| `TAILSCALED_SOCKET`, `TAILSCALE_BIN` | tailscaled's socket (default `/var/run/tailscale/tailscaled.sock`) and the CLI for `cli` mode |
+| `TAILSCALE_SERVE_FROM` | addresses `tailscale serve` connects from; only these may name the caller (default `127.0.0.1,::1`; set in docker-compose.yml) |
 | `BACKUP_*`, `RCLONE_CONFIG_*` | backup schedule, retention, off-site copy |
 | `ALERT_WEBHOOK_URL` | where failure alerts go |
 
@@ -236,7 +326,7 @@ A pack gets a new version only when its content changes. Rebuilds happen automat
 **Not yet tested:**
 - DrugBank, ICD-11 and SNOMED imports (need keys)
 - the Google provider (needs a key)
-- HTTPS through `tailscale serve` on the real host
+- HTTPS through `tailscale serve` on the real host, and box enrollment through it (tested with Tailscale stubbed; whois tested against a real tailnet with the CLI, not the socket)
 - uploading backups to a real remote
 - `run-ingest.sh` from cron on a Linux host
 

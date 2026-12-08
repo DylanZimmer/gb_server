@@ -28,10 +28,10 @@ const db = require('../src/db/sqlite');
 let server;
 let base;
 
-async function call(method, url, { key, body } = {}) {
+async function call(method, url, { key, body, headers = {} } = {}) {
   const res = await fetch(base + url, {
     method,
-    headers: { ...(key ? { Authorization: `Bearer ${key}` } : {}), ...(body ? { 'Content-Type': 'application/json' } : {}) },
+    headers: { ...(key ? { Authorization: `Bearer ${key}` } : {}), ...(body ? { 'Content-Type': 'application/json' } : {}), ...headers },
     body: body ? JSON.stringify(body) : undefined,
   });
   const text = await res.text();
@@ -215,4 +215,192 @@ test('concept IDs are stable and follow the source priority', () => {
   const fever = concepts.ensureConcept({ kind: 'symptom', name: 'Fever', mappings: [{ system: 'icd11', id: 'MG26' }] });
   assert.equal(fever.concept.concept_id, 'CX--ICDMG26');
   assert.equal(concepts.ensurePair(a.concept.concept_id, fever.concept.concept_id).concept_id, 'CX-RX999001-ICDMG26');
+});
+
+test('boxes enroll themselves over the tailnet', async () => {
+  const tailnet = require('../src/tailnet');
+  const config = require('../src/config');
+  // Stand-in for Tailscale: the tailnet devices the test knows about.
+  const devices = {
+    '100.64.0.10': { StableID: 'nBOX1CNTRL', ComputedName: 'box-kyiv', Name: 'box-kyiv.example.ts.net.', Tags: ['tag:codex-box'] },
+    '100.64.0.11': { StableID: 'nBOX2CNTRL', ComputedName: 'box-nairobi', Name: 'box-nairobi.example.ts.net.', Tags: ['tag:codex-box'] },
+    '100.64.0.20': { StableID: 'nLAPTOPCNTRL', ComputedName: 'someones-laptop', Name: 'someones-laptop.example.ts.net.', Tags: null },
+  };
+  const realWhois = tailnet.whois;
+  tailnet.whois = async (ip) => tailnet.toDevice(devices[ip] ? { Node: devices[ip] } : null, ip);
+  // `tailscale serve` connects from 127.0.0.1 (in TAILSCALE_SERVE_FROM by default) and sets X-Forwarded-For.
+  const from = (ip) => ({ 'X-Forwarded-For': ip });
+  const ua = { country: 'UA', languages: ['uk'] };
+
+  try {
+    // Not through `tailscale serve`, untagged and unknown devices are refused.
+    assert.equal((await call('POST', '/v1/instances/enroll', { body: {} })).status, 403);
+    const laptop = await call('POST', '/v1/instances/enroll', { body: {}, headers: from('100.64.0.20') });
+    assert.equal(laptop.status, 403);
+    assert.match(laptop.json.error, /not tagged tag:codex-box/);
+    assert.equal((await call('POST', '/v1/instances/enroll', { body: {}, headers: from('100.64.0.99') })).status, 403);
+
+    // A tagged box enrolls, and its key works from its own device.
+    const enrolled = await call('POST', '/v1/instances/enroll', { body: { assignment: ua }, headers: from('100.64.0.10') });
+    assert.equal(enrolled.status, 201);
+    assert.equal(enrolled.json.created, true);
+    const box = enrolled.json.instance;
+    assert.match(box.id, /^i_[0-9a-f]{10}$/);
+    assert.equal(box.name, 'box-kyiv');
+    assert.equal(box.enrolled_via, 'tailnet');
+    assert.deepEqual(box.assignment, ua);
+    assert.equal(box.tailnet.node_id, 'nBOX1CNTRL');
+    let key = enrolled.json.api_key;
+    const checkIn = await call('POST', '/v1/instances/check-in', { key, body: { installed: {} }, headers: from('100.64.0.10') });
+    assert.equal(checkIn.status, 200);
+    assert.deepEqual(checkIn.json.install.map((p) => p.id), ['core', 'lang-uk', 'country-UA']);
+
+    // Enrolling again from the same device: same instance, new key; the old key stops working.
+    const again = await call('POST', '/v1/instances/enroll', { body: {}, headers: from('100.64.0.10') });
+    assert.equal(again.status, 200);
+    assert.equal(again.json.created, false);
+    assert.equal(again.json.instance.id, box.id);
+    assert.equal((await call('POST', '/v1/instances/check-in', { key, body: {}, headers: from('100.64.0.10') })).status, 401);
+    key = again.json.api_key;
+
+    // The key from another tailnet device is refused.
+    const stolen = await call('POST', '/v1/instances/check-in', { key, body: {}, headers: from('100.64.0.11') });
+    assert.equal(stolen.status, 403);
+    assert.match(stolen.json.error, /another tailnet device/);
+
+    // After an admin unlinks it (a rebuilt box), it is tied to the device it checks in from next.
+    assert.equal((await call('PATCH', `/v1/admin/principals/${box.id}`, { key: ADMIN, body: { tailnet: null } })).status, 200);
+    assert.equal((await call('POST', '/v1/instances/check-in', { key, body: {}, headers: from('100.64.0.11') })).status, 200);
+    let listed = (await call('GET', '/v1/admin/instances', { key: ADMIN })).json.instances.find((i) => i.id === box.id);
+    assert.equal(listed.tailnet.node_id, 'nBOX2CNTRL');
+    assert.equal(listed.tailnet.ip, '100.64.0.11');
+
+    // A box added by hand is tied to its device at its first check-in through the tailnet.
+    const manual = await call('POST', '/v1/admin/instances', { key: ADMIN, body: { name: 'Hand-made', assignment: ua } });
+    assert.equal(manual.json.instance.enrolled_via, 'admin');
+    assert.equal(manual.json.instance.tailnet, null);
+    assert.equal((await call('POST', '/v1/instances/check-in', { key: manual.json.api_key, body: {} })).status, 200, 'works off the tailnet');
+    // box-nairobi's device already belongs to the first box: nothing is recorded, but the check-in works.
+    assert.equal((await call('POST', '/v1/instances/check-in', { key: manual.json.api_key, body: {}, headers: from('100.64.0.11') })).status, 200);
+    listed = (await call('GET', '/v1/admin/instances', { key: ADMIN })).json.instances.find((i) => i.id === manual.json.instance.id);
+    assert.equal(listed.tailnet, null);
+
+    // A revoked box can't enroll back in.
+    await call('PATCH', `/v1/admin/principals/${box.id}`, { key: ADMIN, body: { revoked: true } });
+    const revoked = await call('POST', '/v1/instances/enroll', { body: {}, headers: from('100.64.0.11') });
+    assert.equal(revoked.status, 403);
+    assert.match(revoked.json.error, /revoked/);
+
+    // Turned off: nobody enrolls.
+    config.tailnet.autoEnroll = false;
+    assert.equal((await call('POST', '/v1/instances/enroll', { body: {}, headers: from('100.64.0.10') })).status, 403);
+    config.tailnet.autoEnroll = true;
+
+    // Tailscale unreachable: enrollment fails clearly, check-ins keep working.
+    tailnet.whois = async () => { throw new Error('tailscaled is not running'); };
+    const down = await call('POST', '/v1/instances/enroll', { body: {}, headers: from('100.64.0.10') });
+    assert.equal(down.status, 503);
+    assert.equal((await call('POST', '/v1/instances/check-in', { key: manual.json.api_key, body: {}, headers: from('100.64.0.10') })).status, 200);
+
+    const actions = (await call('GET', '/v1/admin/audit', { key: ADMIN })).json;
+    const names = JSON.stringify(actions);
+    for (const a of ['instance.enroll', 'instance.re_enroll', 'instance.enroll_refused', 'instance.device_mismatch']) assert.ok(names.includes(a), a);
+  } finally {
+    tailnet.whois = realWhois;
+  }
+});
+
+test('only `tailscale serve` may name the caller', () => {
+  const { callerAddr } = require('../src/tailnet');
+  const req = (remoteAddress, xff) => ({ socket: { remoteAddress }, get: (h) => (h.toLowerCase() === 'x-forwarded-for' ? xff : undefined) });
+  assert.equal(callerAddr(req('127.0.0.1', '100.64.0.10')), '100.64.0.10');
+  assert.equal(callerAddr(req('::ffff:127.0.0.1', '100.64.0.10')), '100.64.0.10');
+  assert.equal(callerAddr(req('::1', 'fd7a:115c:a1e0::1')), 'fd7a:115c:a1e0::1');
+  assert.equal(callerAddr(req('172.31.250.7', '100.64.0.10')), null, 'another container');
+  assert.equal(callerAddr(req('100.64.0.20', '100.64.0.10')), null, 'a direct tailnet connection');
+  assert.equal(callerAddr(req('127.0.0.1', undefined)), null);
+  assert.equal(callerAddr(req('127.0.0.1', 'not-an-ip')), null);
+});
+
+test('per-app check-in closes the gap: missing, newer, different and damaged packs', async () => {
+  const inst = await call('POST', '/v1/admin/instances', { key: ADMIN, body: { name: 'Gap box', assignment: { country: 'UA', languages: ['uk'] } } });
+  const key = inst.json.api_key;
+  const checkIn = (apps) => call('POST', '/v1/instances/check-in', { key, body: { apps } });
+
+  // Nothing installed: everything is missing, in install order, with Codex's file for the language pack.
+  const first = await checkIn({ codex: { version: '1.0.0', installed: {} } });
+  assert.equal(first.status, 200);
+  assert.equal(first.json.install, undefined, 'new-style replies have only apps');
+  const plan = first.json.apps.codex;
+  assert.deepEqual(plan.install.map((p) => [p.id, p.reason, p.position]), [['core', 'missing', 0], ['lang-uk', 'missing', 1], ['country-UA', 'missing', 2]]);
+  const langUk = plan.install.find((p) => p.id === 'lang-uk');
+  assert.equal(langUk.file.url, langUk.codex_url);
+  assert.equal(langUk.file.sha256, langUk.codex_sha256);
+  const core = plan.install.find((p) => p.id === 'core');
+  assert.equal(core.file.url, core.url);
+  assert.match(core.content_hash, /^[0-9a-f]{64}$/);
+
+  const latest = Object.fromEntries(plan.install.map((p) => [p.id, p]));
+  const exact = (id) => ({ version: latest[id].version, content_hash: latest[id].content_hash, intact: true });
+
+  // Up to date, reported with fingerprints: nothing to do.
+  const same = await checkIn({ codex: { installed: { core: exact('core'), 'lang-uk': exact('lang-uk'), 'country-UA': exact('country-UA') } } });
+  assert.deepEqual([same.json.apps.codex.install, same.json.apps.codex.update, same.json.apps.codex.remove], [[], [], []]);
+
+  // Older, higher (server restored from a backup), same number with other content, damaged, extra.
+  const gap = await checkIn({ codex: { installed: {
+    core: { version: latest.core.version + 5, content_hash: latest.core.content_hash },
+    'lang-uk': { version: latest['lang-uk'].version, content_hash: 'f'.repeat(64) },
+    'country-UA': { ...exact('country-UA'), intact: false },
+    'lang-ru': 2,
+  } } });
+  const g = gap.json.apps.codex;
+  assert.deepEqual(g.update.map((p) => [p.id, p.reason]), [['core', 'version_differs'], ['lang-uk', 'content_differs'], ['country-UA', 'damaged']]);
+  assert.equal(g.update[0].from_version, latest.core.version + 5);
+  assert.deepEqual(g.remove, ['lang-ru']);
+
+  // An older version is a plain update (the demo packs may all be at version 1, so make core look older
+  // by reporting the box one version below the server's: pretend the server is a version ahead).
+  db.get().prepare("UPDATE pack_versions SET version = version + 1 WHERE pack_id = 'core'").run();
+  const older = await checkIn({ codex: { installed: { core: exact('core'), 'lang-uk': exact('lang-uk'), 'country-UA': exact('country-UA') } } });
+  assert.deepEqual(older.json.apps.codex.update.map((p) => [p.id, p.reason, p.from_version]), [['core', 'newer_version', latest.core.version]]);
+  db.get().prepare("UPDATE pack_versions SET version = version - 1 WHERE pack_id = 'core'").run();
+
+  // Codex's language packs chosen on the box's page replace the assignment's languages, for Codex only.
+  const chosen = await checkIn({ codex: { installed: { core: exact('core'), 'lang-uk': exact('lang-uk'), 'country-UA': exact('country-UA') }, settings: { languages: ['ru', 'en', 'ru'] } } });
+  assert.equal(chosen.status, 200);
+  assert.deepEqual(chosen.json.apps.codex.install.map((p) => p.id), ['lang-en', 'lang-ru']);
+  assert.deepEqual(chosen.json.apps.codex.remove, ['lang-uk']);
+  assert.deepEqual(chosen.json.assignment.languages, ['uk'], 'the box assignment is unchanged');
+  const none = await checkIn({ codex: { installed: { core: exact('core'), 'lang-uk': exact('lang-uk'), 'country-UA': exact('country-UA') }, settings: { languages: [] } } });
+  assert.deepEqual([none.json.apps.codex.install, none.json.apps.codex.remove], [[], ['lang-uk']]);
+  assert.equal((await checkIn({ codex: { installed: {}, settings: { languages: ['not a code'] } } })).status, 400);
+  assert.equal((await checkIn({ codex: { installed: {}, settings: ['uk'] } })).status, 400);
+  const storedSettings = (await call('GET', '/v1/admin/instances', { key: ADMIN })).json.instances.find((i) => i.id === inst.json.instance.id);
+  assert.deepEqual(storedSettings.apps.codex.settings, { languages: [] });
+
+  // Unknown apps get a message, and checking in one app keeps what the server knows about the others.
+  const other = await checkIn({ notes: { installed: {} } });
+  assert.match(other.json.apps.notes.message, /does not manage an app called "notes"/);
+  const listed = (await call('GET', '/v1/admin/instances', { key: ADMIN })).json.instances.find((i) => i.id === inst.json.instance.id);
+  assert.equal(listed.apps.codex.installed.core.version, latest.core.version, 'codex inventory kept');
+  assert.equal(listed.apps.codex.installed.core.content_hash, latest.core.content_hash);
+  assert.deepEqual(listed.installed, Object.fromEntries(Object.entries(listed.apps.codex.installed).map(([id, h]) => [id, h.version])));
+
+  // Sync reports: the server's record of which boxes are up to date, per app.
+  const report = (roundId, status, extra = {}) => call('POST', '/v1/instances/report', { key, body: {
+    round_id: roundId, trigger: 'schedule', started_at: new Date().toISOString(), finished_at: new Date().toISOString(),
+    apps: { codex: { status, changes: ['installed core@1'], errors: status === 'ok' ? [] : ['lang-uk@9: checksum mismatch'], ...extra } },
+  } });
+  assert.equal((await report('r1', 'ok')).status, 200);
+  assert.equal((await report('r2', 'partial')).status, 200);
+  assert.equal((await report('r2', 'partial')).status, 200, 'sending the same round again replaces it');
+  assert.equal((await report('r3', 'weird')).status, 400);
+  assert.equal((await call('POST', '/v1/instances/report', { key, body: { apps: {} } })).status, 400);
+  const withSync = (await call('GET', '/v1/admin/instances', { key: ADMIN })).json.instances.find((i) => i.id === inst.json.instance.id);
+  assert.equal(withSync.last_sync.codex.status, 'partial');
+  assert.deepEqual(withSync.last_sync.codex.errors, ['lang-uk@9: checksum mismatch']);
+  assert.ok(withSync.last_sync.codex.last_ok_at, 'last fully up-to-date time is kept');
+  const history = await call('GET', `/v1/admin/instances/${inst.json.instance.id}/reports`, { key: ADMIN });
+  assert.deepEqual(history.json.reports.map((r) => [r.round_id, r.status]), [['r2', 'partial'], ['r1', 'ok']]);
 });

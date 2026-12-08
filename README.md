@@ -41,7 +41,7 @@ Details (commands, API, settings, rules, test results) are in [docs/REFERENCE.md
 
 Two things run on the host, outside the containers:
 
-- **Tailscale** is the front door. `tailscale serve` gives the server an HTTPS address on the tailnet (`https://<machine>.<tailnet>.ts.net`) and forwards to gb-server on `localhost:3000`. Only devices on the tailnet can reach it; nothing is exposed to the public internet.
+- **Tailscale** is the front door. `tailscale serve` gives the server an HTTPS address on the tailnet (`https://<machine>.<tailnet>.ts.net`) and forwards to gb-server on `localhost:3000`. Only devices on the tailnet can reach it; nothing is exposed to the public internet. It is also how boxes are identified: a new box (a tailnet device tagged `tag:codex-box`) enrolls itself at its first sync, and each box's key works only from its own device. See "Box enrollment" in [docs/REFERENCE.md](docs/REFERENCE.md).
 - [scripts/run-ingest.sh](scripts/run-ingest.sh), run by a scheduled job: it starts Neo4j, runs ingest, has gb-server link and rebuild, then stops Neo4j.
 
 ---
@@ -98,13 +98,14 @@ Then, from any device on the tailnet, open `https://<machine>.<tailnet>.ts.net/a
 - translations, review, machine translation (Google)
 - versioned language and country packs
 - box check-in and downloads
+- boxes enrolling themselves over the tailnet
 - accounts and roles, the admin page
 - nightly backups, failure alerts
 
 **Not yet tested** (needs your accounts):
 - DrugBank, ICD-11 and SNOMED imports
 - Google Translate
-- HTTPS through `tailscale serve` on the real host
+- HTTPS through `tailscale serve` on the real host, and box enrollment through it
 - off-site backup upload
 
 **The Codex boxes' side** is built (see Codex's README, "Connecting to the Codex server"):

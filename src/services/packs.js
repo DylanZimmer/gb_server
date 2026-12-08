@@ -35,6 +35,7 @@ function describe(row) {
     size: row.size,
     requires_core: row.requires_core,
     built_at: row.built_at,
+    content_hash: row.content_hash,
     url,
     codex_url: row.compat_file ? `${url}?format=codex` : null,
     codex_sha256: row.compat_sha256 || null,
@@ -218,24 +219,59 @@ function scheduleRebuild() {
   if (timer.unref) timer.unref();
 }
 
+/** What a box reports for one installed pack: a version, or { version, content_hash?, intact? }. */
+function normalizeInstalled(entry) {
+  if (entry && typeof entry === 'object') {
+    return {
+      version: Number(entry.version),
+      content_hash: typeof entry.content_hash === 'string' && entry.content_hash ? entry.content_hash : null,
+      intact: typeof entry.intact === 'boolean' ? entry.intact : null,
+    };
+  }
+  return { version: Number(entry), content_hash: null, intact: null };
+}
+
 /**
- * Works out what an instance should install, update and remove for its assignment.
- * Core is listed first so it is installed before packs that need it.
+ * Works out what a box should install, update and remove for its assignment: the gap between what it
+ * should have (the latest version of every pack its assignment needs) and what it reports having.
+ *
+ * A pack is updated (re-installed) when any of these is true, with the reason in `reason`:
+ *   newer_version     the server has a newer version
+ *   version_differs   the box has a version the server's latest isn't, e.g. a higher one after the server
+ *                     was restored from a backup; the server's version wins
+ *   content_differs   same version number, different content (the box reports the content_hash it installed)
+ *   damaged           the app says its copy no longer matches what it installed
+ * Packs not installed are listed in `install` (reason "missing"). Every item has a `position`: install in
+ * that order, so core goes in before the packs that need it. Each item's `file` is the file to download for `format` ("codex": Codex's
+ * format for language packs).
  */
-function planFor(assignment, installed = {}) {
+function planFor(assignment, installed = {}, { format = null } = {}) {
   const wanted = ['core', ...assignment.languages.map((l) => `lang-${l}`), `country-${assignment.country}`];
   const install = [];
   const update = [];
   const unavailable = [];
-  for (const id of wanted) {
+  for (const [position, id] of wanted.entries()) {
     const latest = latestVersion(id);
     if (!latest) {
       unavailable.push(id);
       continue;
     }
-    const have = Number(installed[id]);
-    if (!have) install.push(describe(latest));
-    else if (have < latest.version) update.push({ ...describe(latest), from_version: have });
+    const item = { ...describe(latest), position };
+    const useCompat = format === 'codex' && item.codex_url;
+    item.file = useCompat
+      ? { url: item.codex_url, sha256: item.codex_sha256, size: latest.compat_size }
+      : { url: item.url, sha256: item.sha256, size: item.size };
+    const have = id in installed ? normalizeInstalled(installed[id]) : null;
+    if (!have || !(have.version > 0)) {
+      install.push({ ...item, reason: 'missing' });
+      continue;
+    }
+    let reason = null;
+    if (have.version < latest.version) reason = 'newer_version';
+    else if (have.version !== latest.version) reason = 'version_differs';
+    else if (have.content_hash && have.content_hash !== latest.content_hash) reason = 'content_differs';
+    else if (have.intact === false) reason = 'damaged';
+    if (reason) update.push({ ...item, from_version: have.version, reason });
   }
   const remove = Object.keys(installed).filter((id) => !wanted.includes(id)).sort();
   return { install, update, remove, unavailable };
@@ -247,5 +283,5 @@ function filePath(row, format) {
 }
 
 module.exports = {
-  PACK_ID, buildAll, scheduleRebuild, catalog, latestVersion, getVersion, listVersions, describe, planFor, filePath,
+  PACK_ID, buildAll, scheduleRebuild, catalog, latestVersion, getVersion, listVersions, describe, planFor, normalizeInstalled, filePath,
 };

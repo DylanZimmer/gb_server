@@ -27,6 +27,13 @@ function toPrincipal(row) {
     last_seen_at: row.last_seen_at,
     last_check_in_at: row.last_check_in_at,
     created_at: row.created_at,
+    ...(row.kind === 'instance' ? {
+      apps: parseJson(row.apps, {}),
+      enrolled_via: row.enrolled_via || 'admin',
+      tailnet: row.tailscale_node_id ? {
+        node_id: row.tailscale_node_id, name: row.tailscale_name, ip: row.tailscale_ip, seen_at: row.tailscale_seen_at,
+      } : null,
+    } : {}),
   };
 }
 
@@ -84,10 +91,63 @@ function listPrincipals(kind) {
   return db.get().prepare('SELECT * FROM principals WHERE kind = ? ORDER BY created_at').all(kind).map(toPrincipal);
 }
 
-function updatePrincipal(id, { revoked, assignment, languages, name }) {
+// ── Boxes on the tailnet ────────────────────────────────────────────────────
+
+const instanceByNode = (nodeId) =>
+  db.get().prepare("SELECT * FROM principals WHERE kind = 'instance' AND tailscale_node_id = ?").get(nodeId);
+
+/** Records the tailnet device an instance was seen on. */
+function recordDevice(id, device) {
+  db.get()
+    .prepare('UPDATE principals SET tailscale_node_id = ?, tailscale_name = ?, tailscale_ip = ?, tailscale_seen_at = ? WHERE id = ?')
+    .run(device.node_id, device.name, device.ip, now(), id);
+}
+
+/**
+ * Enrolls the box on a tailnet device (already checked by the caller to carry the enrollment tag).
+ * A device gets one instance: enrolling again from the same device (e.g. after the box lost its key)
+ * issues a new key for its existing instance, keeping its ID and history.
+ */
+function enrollInstance(device, { assignment = null } = {}) {
+  return db.tx(() => {
+    const existing = instanceByNode(device.node_id);
+    if (existing) {
+      if (existing.revoked) throw new HttpError(403, `This device's box (${existing.id}) was revoked; ask an admin`);
+      const apiKey = rotateKey(existing.id);
+      recordDevice(existing.id, device);
+      if (assignment) db.get().prepare('UPDATE principals SET assignment = ? WHERE id = ?').run(JSON.stringify(assignment), existing.id);
+      return { principal: getPrincipal(existing.id), apiKey, created: false };
+    }
+    const { principal, apiKey } = createPrincipal({ kind: 'instance', name: device.name, role: 'instance', assignment });
+    db.get().prepare("UPDATE principals SET enrolled_via = 'tailnet' WHERE id = ?").run(principal.id);
+    recordDevice(principal.id, device);
+    return { principal: getPrincipal(principal.id), apiKey, created: true };
+  });
+}
+
+/**
+ * Checks a box's key against the tailnet device it was used from. An instance not yet tied to a device
+ * (added on the admin page) is tied to the first device it checks in from. Returns what happened:
+ * 'same', 'linked', 'taken' (another instance has that device; nothing recorded) or 'mismatch'.
+ */
+function matchDevice(principal, device) {
+  const row = db.get().prepare('SELECT tailscale_node_id FROM principals WHERE id = ?').get(principal.id);
+  if (row.tailscale_node_id && row.tailscale_node_id !== device.node_id) return 'mismatch';
+  if (!row.tailscale_node_id) {
+    const other = instanceByNode(device.node_id);
+    if (other && other.id !== principal.id) return 'taken';
+  }
+  recordDevice(principal.id, device);
+  return row.tailscale_node_id ? 'same' : 'linked';
+}
+
+function updatePrincipal(id, { revoked, assignment, languages, name, tailnet }) {
   const current = getPrincipal(id);
   if (!current) throw new HttpError(404, 'Not found');
   const d = db.get();
+  if (tailnet === null) {
+    d.prepare('UPDATE principals SET tailscale_node_id = NULL, tailscale_name = NULL, tailscale_ip = NULL, tailscale_seen_at = NULL WHERE id = ?').run(id);
+  }
   if (revoked !== undefined) d.prepare('UPDATE principals SET revoked = ? WHERE id = ?').run(revoked ? 1 : 0, id);
   if (assignment !== undefined) d.prepare('UPDATE principals SET assignment = ? WHERE id = ?').run(assignment ? JSON.stringify(assignment) : null, id);
   if (languages !== undefined) d.prepare('UPDATE principals SET languages = ? WHERE id = ?').run(JSON.stringify(languages), id);
@@ -103,4 +163,7 @@ function rotateKey(id) {
   return apiKey;
 }
 
-module.exports = { authenticate, requireRole, createPrincipal, getPrincipal, listPrincipals, updatePrincipal, rotateKey, ROLES };
+module.exports = {
+  authenticate, requireRole, createPrincipal, getPrincipal, listPrincipals, updatePrincipal, rotateKey,
+  enrollInstance, matchDevice, ROLES,
+};

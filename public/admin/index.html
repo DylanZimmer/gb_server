@@ -170,6 +170,35 @@ const VIEWS = {
     const country = el('input', { placeholder: 'country, e.g. UA', size: 8 });
     const langs = el('input', { placeholder: 'languages, e.g. uk', size: 14 });
     const created = el('pre');
+    const history = el('div');
+    const STATUS = { ok: ['up to date', 'good'], partial: ['some problems', 'bad'], failed: ['failed', 'bad'], skipped: ['skipped', 'muted'] };
+    const appCell = (i) => {
+      const ids = [...new Set([...Object.keys(i.apps || {}), ...Object.keys(i.last_sync || {})])].sort();
+      if (!ids.length) return el('span', { class: 'muted' }, 'not synced yet');
+      return ids.map((id) => {
+        const s = (i.last_sync || {})[id];
+        const have = (i.apps || {})[id];
+        const [label, cls] = s ? STATUS[s.status] : ['no report yet', 'muted'];
+        return el('div', {}, el('b', {}, id), ' ', el('span', { class: cls }, label),
+          s ? el('span', { class: 'muted' }, ` · ${when(s.finished_at || s.received_at)}`) : '',
+          s && s.status !== 'ok' && s.last_ok_at ? el('div', { class: 'muted' }, `last fully up to date ${when(s.last_ok_at)}`) : '',
+          s && s.errors.length ? el('div', { class: 'bad' }, s.errors.join('; ')) : '',
+          s && s.detail ? el('div', { class: 'muted' }, s.detail) : '',
+          have ? el('div', { class: 'muted' }, Object.entries(have.installed || {}).map(([p, h]) => `${p}@${h.version}`).join(', ') || 'nothing installed') : '');
+      });
+    };
+    const showHistory = async (i) => {
+      try {
+        const { reports } = await api('GET', `/admin/instances/${i.id}/reports?limit=100`);
+        history.replaceChildren(el('h3', {}, `Sync history: ${i.name}`), reports.length
+          ? table(['When', 'App', 'Trigger', 'Result', 'Changes', 'Problems'], reports.map((r) => el('tr', {},
+              el('td', {}, when(r.finished_at || r.received_at)), el('td', {}, r.app), el('td', { class: 'muted' }, r.trigger || ''),
+              el('td', { class: STATUS[r.status][1] }, STATUS[r.status][0]),
+              el('td', { class: 'muted' }, r.changes.join('; ') || '—'), el('td', { class: 'bad' }, [r.errors.join('; '), r.detail || ''].filter(Boolean).join(' · ')))))
+          : el('p', { class: 'muted' }, 'No sync reports yet.'));
+        history.scrollIntoView();
+      } catch (e) { show(e.message, true); }
+    };
     view.append(el('div', { class: 'bar' }, name, country, langs, el('button', { class: 'act primary', onclick: async () => {
       try {
         const r = await api('POST', '/admin/instances', { name: name.value,
@@ -178,15 +207,22 @@ const VIEWS = {
         refresh();
       } catch (e) { show(e.message, true); }
     } }, 'Add instance')), created,
-    table(['Name', 'Assignment', 'Installed packs', 'Last check-in', ''], instances.map((i) => el('tr', {},
-      el('td', {}, i.name, el('div', { class: 'muted' }, i.id)),
+    table(['Name', 'Tailnet device', 'Assignment', 'Apps', 'Last check-in', ''], instances.map((i) => el('tr', {},
+      el('td', {}, i.name, el('div', { class: 'muted' }, i.id, i.enrolled_via === 'tailnet' ? ' · enrolled itself' : '')),
+      el('td', {}, i.tailnet
+        ? [i.tailnet.name, el('div', { class: 'muted' }, i.tailnet.ip, ' ',
+            el('button', { class: 'act', title: 'Use when the box was rebuilt and joined the tailnet as a new device', onclick: async () => {
+              if (!confirm(`Unlink ${i.name} from ${i.tailnet.name}? It is linked again to the device it next checks in from.`)) return;
+              try { await api('PATCH', '/admin/principals/' + i.id, { tailnet: null }); refresh(); } catch (e) { show(e.message, true); }
+            } }, 'Unlink'))]
+        : el('span', { class: 'muted' }, 'not seen yet')),
       el('td', {}, i.assignment ? `${i.assignment.country} · ${i.assignment.languages.join(', ')}` : el('span', { class: 'muted' }, 'none')),
-      el('td', { class: 'muted' }, Object.entries(i.installed || {}).map(([p, v]) => `${p}@${v}`).join(', ') || '—'),
+      el('td', {}, appCell(i)),
       el('td', {}, when(i.last_check_in_at)),
-      el('td', {}, i.revoked ? el('span', { class: 'bad' }, 'revoked') : el('button', { class: 'act', onclick: async () => {
+      el('td', {}, el('button', { class: 'act', onclick: () => showHistory(i) }, 'History'), ' ', i.revoked ? el('span', { class: 'bad' }, 'revoked') : el('button', { class: 'act', onclick: async () => {
         if (!confirm(`Revoke ${i.name}? It will no longer be able to sync.`)) return;
         try { await api('PATCH', '/admin/principals/' + i.id, { revoked: true }); refresh(); } catch (e) { show(e.message, true); }
-      } }, 'Revoke'))))));
+      } }, 'Revoke'))))), history);
     function refresh() { view.replaceChildren(); VIEWS.instances(view).then(() => view.append(created)); }
   },
 
